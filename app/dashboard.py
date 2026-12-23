@@ -3,13 +3,16 @@
 Run from the repository root:
     streamlit run app/dashboard.py
 
-Tabs: message queue (4 models), model comparison, priority safety,
-confusion matrix, and the manual error analysis.
+Tabs: classify a message (live RoBERTa), message queue (4 models), model
+comparison, priority safety, confusion matrix, and the manual error analysis.
 """
 import glob
+import html
 import os
+from pathlib import Path
 import re
 import sys
+import traceback
 
 import altair as alt
 import numpy as np
@@ -37,7 +40,98 @@ SCORE_NAME = {"svm": "Confidence", "distilbert": "Confidence",
               "bertweet": "Seed agreement", "roberta": "Seed agreement"}
 PRIO_COLORS = alt.Scale(domain=["high", "normal"], range=["#d62728", "#2ca02c"])
 
+# Fine-tuned RoBERTa (seed 42) stored on the Hugging Face Hub. Set it to your own
+# repository, or define HF_MODEL in the app's secrets / environment.
+HF_MODEL = os.environ.get("HF_MODEL", "bread0101010/humaid-roberta-seed42")
+HF_SUBFOLDER = os.environ.get("HF_SUBFOLDER", "seed_42")  # folder inside the repo
+BASE_TOKENIZER = "roberta-base"  # fine-tuning does not change the tokenizer
+MAX_LENGTH = 64  # same maximum length as in training
+
+EXAMPLES = {
+    "Urgent request": "We are trapped on the roof with two children, the water keeps rising. Please send a boat!",
+    "Casualties": "At least 12 people have died and dozens are injured after the earthquake.",
+    "Damaged road": "The main bridge into town has collapsed and the highway is flooded.",
+}
+
 st.set_page_config(page_title="Crisis Message Dashboard", layout="wide")
+
+
+# ----------------------------------------------------- live classifier
+def split_hashtag(m):
+    w = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", m.group(1))
+    return re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", w)
+
+
+def clean_text(t):
+    """Approximation of the cleaning used for the training data (matches 99% of
+    the cleaned_text column). Replace with the team's own function if you have it."""
+    t = html.unescape(t)
+    t = re.sub(r"^RT\s+@\w+", "", t)
+    t = re.sub(r"@\w+", " @USER ", t)
+    t = re.sub(r"#(\w+)", split_hashtag, t)
+    t = re.sub(r"\bRT\b", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _resolve_hf_model_and_token():
+    model_source = HF_MODEL
+    hf_token = os.environ.get("HF_TOKEN")
+    try:
+        secret_model = st.secrets.get("HF_MODEL")
+        if secret_model:
+            model_source = secret_model
+    except Exception:
+        pass
+    try:
+        secret_token = st.secrets.get("HF_TOKEN")
+        if secret_token:
+            hf_token = secret_token
+    except Exception:
+        pass
+    return model_source, hf_token
+
+
+@st.cache_resource(show_spinner="Loading the RoBERTa model (about a minute the first time)...")
+def load_classifier():
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    model_source, hf_token = _resolve_hf_model_and_token()
+    if not model_source:
+        raise ValueError("HF_MODEL is empty or None.")
+
+    local_dir = Path(model_source)
+    if local_dir.exists() and local_dir.is_dir() and not any(local_dir.iterdir()):
+        raise FileNotFoundError(f"Model directory is empty: {local_dir}")
+
+    kwargs = {"subfolder": HF_SUBFOLDER}
+    if hf_token:
+        kwargs["token"] = hf_token
+    try:
+        # Use the tokenizer saved with the model if it is complete...
+        tok = AutoTokenizer.from_pretrained(model_source, use_fast=True, **kwargs)
+    except Exception:
+        # ...otherwise fall back to the original roberta-base tokenizer
+        # (fine-tuning does not change it).
+        tok = AutoTokenizer.from_pretrained(BASE_TOKENIZER)
+
+    model = AutoModelForSequenceClassification.from_pretrained(model_source, **kwargs)
+    model.eval()
+    return tok, model
+
+
+def classify(text):
+    """Return [(category, probability), ...] sorted from most to least likely."""
+    import torch
+    tok, model = load_classifier()
+    enc = tok(clean_text(text), truncation=True, max_length=MAX_LENGTH, return_tensors="pt")
+    with torch.no_grad():
+        probs = torch.softmax(model(**enc).logits, dim=-1)[0].tolist()
+    labels = [model.config.id2label[i] for i in range(len(probs))]
+    return sorted(zip(labels, probs), key=lambda x: -x[1])
+
+
+def set_example(name):
+    st.session_state.user_msg = EXAMPLES[name]
 
 
 # ------------------------------------------------------------------ data
@@ -133,9 +227,65 @@ st.title("Crisis Message Dashboard")
 st.caption("HumAID test set: messages are classified into a humanitarian category "
            "and ranked by a high/normal priority proxy (not a human urgency label).")
 
-tab_q, tab_cmp, tab_safe, tab_cm, tab_err = st.tabs(
-    ["Message queue", "Model comparison", "Priority safety",
+tab_try, tab_q, tab_cmp, tab_safe, tab_cm, tab_err = st.tabs(
+    ["Classify a message", "Message queue", "Model comparison", "Priority safety",
      "Confusion matrix", "Error analysis"])
+
+# ------------------------------------------------- 0) classify a message
+with tab_try:
+    st.subheader("Classify a message")
+    st.write("Type or paste an English message or tweet. The fine-tuned RoBERTa model "
+             "predicts its humanitarian category and a high/normal priority.")
+    st.caption("Try an example:")
+    ex_cols = st.columns(len(EXAMPLES))
+    for col, name in zip(ex_cols, EXAMPLES):
+        col.button(name, on_click=set_example, args=(name,), key=f"ex_{name}")
+    user_text = st.text_area("Message", key="user_msg", height=120,
+                             placeholder="Example: Our village is flooded and we need help evacuating.")
+    col_btn, col_clr = st.columns([1, 1])
+    run_classify = col_btn.button("Classify", type="primary")
+    if col_clr.button("Clear model cache"):
+        st.cache_resource.clear()
+        st.success("Cleared cached RoBERTa model.")
+    if run_classify:
+        active_model, active_token = _resolve_hf_model_and_token()
+        if not user_text.strip():
+            st.warning("Enter a message first.")
+        elif active_model.startswith("YOUR_HF_USERNAME"):
+            st.info("The model is not connected yet: set HF_MODEL to your Hugging Face repository.")
+        else:
+            try:
+                top = classify(user_text)
+            except Exception as exc:
+                st.error(f"The model could not be loaded or run: {type(exc).__name__}: {exc}")
+                with st.expander("Traceback & debug info"):
+                    st.code(traceback.format_exc())
+                    st.write({
+                        "HF_MODEL": active_model,
+                        "HF_TOKEN_set": bool(active_token),
+                        "RES_exists": os.path.isdir(RES),
+                    })
+            else:
+                label, prob = top[0]
+                prio = PRIORITY_MAP.get(label, "normal")
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Predicted category", label)
+                m2.metric("Confidence", f"{prob:.0%}")
+                m3.metric("Priority", "🔴 HIGH" if prio == "high" else "🟢 normal")
+                if prob < 0.5:
+                    st.info("The model is not sure about this message: the top category has "
+                            "less than 50% probability. A person should check it.")
+                st.markdown("**Most likely categories**")
+                top5 = pd.DataFrame(top[:5], columns=["Category", "Probability"])
+                top5["Priority"] = top5["Category"].map(PRIORITY_MAP)
+                st.dataframe(top5, hide_index=True, width="stretch",
+                             column_config={"Probability": st.column_config.ProgressColumn(
+                                 "Probability", min_value=0.0, max_value=1.0, format="%.2f")})
+                with st.expander("Text given to the model"):
+                    st.code(clean_text(user_text))
+    st.caption("Prototype trained on English disaster tweets (HumAID). Priority is a rule "
+               "based on the predicted category, not a human urgency judgement. "
+               "Do not use it for real emergencies.")
 
 # ---------------------------------------------------------- 1) queue
 with tab_q:
@@ -165,7 +315,7 @@ with tab_q:
         batch = batch[batch["priority"] == prio_filter]
     batch = batch[batch["score"].fillna(1.0) >= min_score]
 
-    same = cats.loc[batch["tweet_id"]].eq(batch["prediction"].values, axis=0).sum(axis=1)
+    same = cats.reindex(batch["tweet_id"]).eq(batch["prediction"].values, axis=0).sum(axis=1)
     batch["agree"] = same.values
     batch["rank"] = batch["priority"].map({"high": 0, "normal": 1})
     batch = batch.sort_values(["rank", "score"], ascending=[True, False])
@@ -288,7 +438,6 @@ with tab_cm:
     ct = pd.crosstab(v["class_label"], v["prediction"], normalize="index")
     ct = ct.reindex(index=sorted(ct.index), columns=sorted(ct.index), fill_value=0)
     long = ct.reset_index().melt("class_label", var_name="predicted", value_name="share")
-    long["text_color"] = np.where(long["share"] > 0.5, "black", "white")
     heat = alt.Chart(long).mark_rect().encode(
         x=alt.X("predicted:N", title="Predicted category", axis=alt.Axis(labelLimit=380)),
         y=alt.Y("class_label:N", title="True category", axis=alt.Axis(labelLimit=380)),
@@ -298,7 +447,7 @@ with tab_cm:
     txt = alt.Chart(long).mark_text(fontSize=11).encode(
         x="predicted:N", y="class_label:N",
         text=alt.Text("share:Q", format=".2f"),
-        color=alt.Color("text_color:N", scale=None))
+        color=alt.condition(alt.datum.share > 0.5, alt.value("black"), alt.value("white")))
     st.altair_chart((heat + txt).properties(height=560), width="stretch")
     st.caption("Each row sums to 1: the share of true messages of that category "
                "that the model assigned to each predicted category. "
